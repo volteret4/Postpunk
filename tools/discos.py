@@ -8,11 +8,12 @@ Es el mismo fichero en todas las webs de Music_Books. Para cada artista de los d
 publicación de tipo álbum, con el año de la primera edición. El artista se identifica por su MBID,
 el que guardó tools/covers.py en music.db (de Wikidata o de Last.fm; se acepta el primero cuyo
 nombre en MusicBrainz coincide con el del libro) o, si no hay, buscándolo por el nombre.
-MusicBrainz admite una consulta por segundo: unos mil artistas tardan unos veinte minutos.
+Primero se miran las bases de datos propias; las demás consultas van por mb_proxy (MB_BASE_URL, por defecto http://127.0.0.1:8800/ws/2), que pone el ritmo
+de una por segundo y cachea: unos mil artistas nuevos tardan unos veinte minutos.
 
 Todo se guarda en la tabla `discog` de la base común ../music.db (clave = nombre en minúsculas),
 con todos los álbumes y sus tipos secundarios, así que cada libro nuevo solo consulta los artistas
-que ningún otro trajo (--retry repite los no encontrados). Genera data/discos.js como
+que ningún otro trajo (--retry repite los no encontrados y los que quedaron sin álbumes). Genera data/discos.js como
 window.<ESPACIO>_DISCOS = {"artista": [[título, año], …]} con los álbumes de estudio y bandas
 sonoras (sin recopilatorios, directos, remezclas…) de los artistas de este libro. Como MusicBrainz
 no marca como recopilatorio muchas reediciones de músicos anteriores al LP, se quitan también los
@@ -34,7 +35,8 @@ from pathlib import Path
 
 UA = 'MusicBooks/1.0 (static book timelines; https://github.com/)'
 DB = Path(os.environ.get('MUSIC_DB') or Path(__file__).resolve().parents[2] / 'music.db')
-API = 'https://musicbrainz.org/ws/2/'
+# Siempre a través de mb_proxy (~/gits/pollo/mb_proxy): pone el ritmo, cachea y evita el baneo por IP.
+API = os.environ.get('MB_BASE_URL', 'http://127.0.0.1:8800/ws/2').rstrip('/') + '/'
 PAGES = 5                    # como mucho 500 álbumes por artista
 COMPILATION = re.compile(r'\b(best of|greatest|essentials?|collection|anthology|the complete|very best|'
                          r'definitive|gold|retrospective|hits|masters of|portrait of|the story of|the legendary|'
@@ -57,18 +59,15 @@ for (const g of ctx[ns].genres.values()) for (const t of g.tracks) artists.add(t
 console.log(JSON.stringify({ ns, artists: [...artists] }));
 """
 
-_last = [0.0]
 
 
 def get(path, **params):
-    """Una consulta a MusicBrainz, respetando su límite de una por segundo."""
+    """Una consulta a MusicBrainz por mb_proxy (el proxy pone el ritmo y la caché)."""
     url = API + path + '?' + urllib.parse.urlencode({**params, 'fmt': 'json'})
     for attempt in range(4):
-        time.sleep(max(0.0, _last[0] + 1.05 - time.monotonic()))
-        _last[0] = time.monotonic()
         req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
@@ -89,6 +88,23 @@ def norm(s):
 
 def dbkey(name):
     return re.sub(r'\s+', ' ', name).strip().lower()
+
+
+def own_albums(name, mbid):
+    """Los álbumes que ya tienen guardados las bases propias (mb_proxy, /local/discografia); [] si no están."""
+    if norm(name) in ('various', 'variousartists', 'varios', 'variosartistas'):
+        return []
+    url = re.sub(r'/ws/2/$', '', API) + '/local/discografia?' + urllib.parse.urlencode({'artist': name})
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            d = json.loads(r.read().decode())
+    except (OSError, ValueError):
+        return []
+    if mbid and d.get('mbid') != mbid:   # otro artista con el mismo nombre
+        return []
+    return d['mbid'], [[g['title'], int(g['first-release-date'][:4]) if g['first-release-date'][:4].isdigit() else None,
+                        ','.join(g.get('secondary-types') or [])]
+                       for g in d['release-groups'] if g.get('primary-type') == 'Album']
 
 
 def albums(mbid):
@@ -122,7 +138,11 @@ def search(name):
 
 
 def lookup(name, rec):
-    tried = set()
+    ids = candidates(rec)
+    own = own_albums(name, ids[0] if ids else '')
+    if own and own[1]:
+        return {'mbid': own[0], 'name': name, 'albums': own[1]}
+    tried, empty = set(), None
     for source in (lambda: candidates(rec), lambda: search(name)):
         for mbid in source():
             if mbid in tried:
@@ -131,10 +151,12 @@ def lookup(name, rec):
             al, credited = albums(mbid)
             if al is None:
                 continue
-            # Sin álbumes no se puede comprobar el nombre: se da por bueno si es el único candidato.
-            if credited is None or norm(credited) == norm(name):
-                return {'mbid': mbid, 'name': credited or name, 'albums': al}
-    return {'none': 1}
+            if credited is not None and norm(credited) == norm(name):
+                return {'mbid': mbid, 'name': credited, 'albums': al}
+            # Sin álbumes no se puede comprobar el nombre: solo vale si ningún otro candidato da más.
+            if credited is None and empty is None:
+                empty = {'mbid': mbid, 'name': name, 'albums': []}
+    return empty or {'none': 1}
 
 
 def end_years(qids):
@@ -162,11 +184,12 @@ def end_years(qids):
 def main(*flags):
     dump = json.loads(subprocess.run(['node', '-e', DUMP], capture_output=True, text=True, check=True).stdout)
     ns, artists = dump['ns'], sorted(dump['artists'])
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(DB, timeout=300)   # otro libro puede estar escribiendo a la vez
     con.execute('CREATE TABLE IF NOT EXISTS discog (key TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL, updated TEXT NOT NULL)')
     have = {k: json.loads(d) for k, d in con.execute('SELECT key, data FROM discog')}
     known = {k: json.loads(d) for k, d in con.execute('SELECT key, data FROM artist')}
-    todo = [a for a in artists if dbkey(a) not in have or ('--retry' in flags and have[dbkey(a)].get('none'))]
+    retry = lambda r: r.get('none') or not r.get('albums')
+    todo = [a for a in artists if dbkey(a) not in have or ('--retry' in flags and retry(have[dbkey(a)]))]
     print(f'{ns}: {len(artists)} artistas, {len(todo)} no están en music.db (≈{len(todo) * 1.3 / 60:.0f} min)')
     for i, a in enumerate(todo, 1):
         rec = lookup(a, known.get(dbkey(a)))
